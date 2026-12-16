@@ -300,7 +300,10 @@ class TestComputeScorecards:
                 names.append("steady_flake in tests/unit/c.tcl")
             cache.store_failures(
                 2000 + i,
-                [{"test_name": n, "error_summary": "e", "log_lines": "x"} for n in names],
+                [
+                    {"test_name": n, "error_summary": "e", "log_lines": "x"}
+                    for n in names
+                ],
             )
         cards = compute_scorecards(cache, days=30)["scorecards"]
         assert [s["test_name"].split()[0] for s in cards] == [

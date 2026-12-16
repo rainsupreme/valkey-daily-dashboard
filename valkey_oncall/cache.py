@@ -77,9 +77,7 @@ _MIGRATIONS = [
         "CREATE INDEX IF NOT EXISTS idx_runs_repo ON workflow_runs(repo)",
     ),
     # Migration 2: keep the row kind the log parser returns
-    (
-        "ALTER TABLE test_failures ADD COLUMN kind TEXT NOT NULL DEFAULT 'test'",
-    ),
+    ("ALTER TABLE test_failures ADD COLUMN kind TEXT NOT NULL DEFAULT 'test'",),
 ]
 
 # Bump this when log_parser.py changes produce different test_name values.
