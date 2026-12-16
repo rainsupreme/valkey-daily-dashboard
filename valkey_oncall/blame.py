@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 
 from valkey_oncall.cache import Cache
 from valkey_oncall.github_client import GitHubActionsClient
+from valkey_oncall.log_parser import sanitize_cached_failure
 from valkey_oncall.stats import regression_confidence
 from valkey_oncall.windowing import run_event, run_key, select_runs
 
@@ -72,7 +73,11 @@ def compute_blame(
         failing = set()
         for job in jobs:
             for f in cache.query_failures(job_id=job["job_id"]):
-                failing.add(f["test_name"])
+                # The cleaned name, as the scorecard uses: a pid in a name
+                # must not make a new regression of the same failure each night.
+                name = sanitize_cached_failure(f["test_name"])
+                if name is not None:
+                    failing.add(name)
         run_failures.append({"run": run, "failing_tests": failing})
 
     # All-history per-test failing keys, for the prior-aware confidence
@@ -87,15 +92,19 @@ def compute_blame(
         dk = run_key(run, per_run)
         for job in cache.query_jobs(run["run_id"], failed_only=True):
             for f in cache.query_failures(job_id=job["job_id"]):
-                hist_fail_dates[f["test_name"]].add(dk)
+                name = sanitize_cached_failure(f["test_name"])
+                if name is not None:
+                    hist_fail_dates[name].add(dk)
 
     def _confidence(test_name: str, onset: str):
         """Prior-aware confidence from all-history counts around onset."""
         fdates = hist_fail_dates.get(test_name, set())
+        # The onset run itself is the failure that raised the question, so it
+        # is evidence for neither side: the runs after it say if it persists.
         pre_total = sum(1 for d in all_dates if d < onset)
-        post_total = sum(1 for d in all_dates if d >= onset)
+        post_total = sum(1 for d in all_dates if d > onset)
         pre_fails = sum(1 for d in fdates if d < onset)
-        post_fails = sum(1 for d in fdates if d >= onset)
+        post_fails = sum(1 for d in fdates if d > onset)
         return regression_confidence(pre_fails, pre_total, post_fails, post_total)
 
     def _quiet_runs(test_name: str) -> int:
@@ -106,31 +115,37 @@ def compute_blame(
         last = max(fdates)
         return sum(1 for d in all_dates if d > last)
 
-    # For each test, find the first appearance (green→red transition)
-    # A transition is: test NOT in run[i-1] failures, but IS in run[i] failures
+    # For each test, find its latest green->red transition: the failing run
+    # right after a run where it passed. A test that flaked once long ago and
+    # broke last week is blamed on last week's switch, not the old flake.
     all_tests = set()
     for rf in run_failures:
         all_tests.update(rf["failing_tests"])
 
+    def _onset_index(test_name: str):
+        failed = [test_name in rf["failing_tests"] for rf in run_failures]
+        for i in range(len(failed) - 1, 0, -1):
+            if failed[i] and not failed[i - 1]:
+                return i
+        # No switch inside the window: it fails from the first run on (or
+        # only fails in the first run).
+        return 0 if failed and failed[0] else None
+
     blame_records: List[Dict] = []
     for test_name in all_tests:
-        # Find the first run where this test failed
-        first_fail_idx = None
-        for i, rf in enumerate(run_failures):
-            if test_name in rf["failing_tests"]:
-                first_fail_idx = i
-                break
+        first_fail_idx = _onset_index(test_name)
 
         if first_fail_idx is None:
             continue
 
-        # Post-onset failure rate: of the runs from the first failure onward,
-        # how many still failed. High => durable regression (blame reliable);
-        # low => likely a one-off flake, so the blamed commit range is not
-        # trustworthy.
-        post_runs = run_failures[first_fail_idx:]
+        # Post-onset failure rate: of the runs after the onset run, how many
+        # failed. High => durable regression (blame reliable); low => likely a
+        # one-off flake, so the blamed commit range is not trustworthy. With no
+        # later run there is no evidence yet: 0.0, and the confidence is
+        # "unknown".
+        post_runs = run_failures[first_fail_idx + 1 :]
         post_fails = sum(1 for rf in post_runs if test_name in rf["failing_tests"])
-        post_onset_rate = round(post_fails / len(post_runs), 4)
+        post_onset_rate = round(post_fails / len(post_runs), 4) if post_runs else 0.0
 
         # Chronological pass/fail series across the detection window (1 = failed
         # that run), plus the index of the onset run. Powers the Regressions-tab

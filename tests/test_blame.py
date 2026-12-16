@@ -274,26 +274,52 @@ class TestComputeBlame:
         assert rec["runs_since_last_fail"] >= q
         assert rec["ongoing"] is False
 
-    def test_confidence_low_for_known_flake(self, cache, mock_client):
-        """A historically flaky test flagging again -> low confidence.
+    def test_single_failure_is_no_evidence_of_a_regression(self, cache, mock_client):
+        """A failure with no later run is the onset, not proof it persists.
 
-        The windowed post_onset_rate is 1.0 (it fails on its only in-window
-        run), which the OLD logic would call 'high'. But the all-history
-        baseline knows this test is a ~30% flake, so the prior-aware
-        confidence correctly says 'low' -- the burst isn't surprising.
+        The test is a known ~30% flake outside the detection window and fails
+        once in the window. The failure that sets the onset must not also
+        count as evidence, or one flake would read as a durable regression.
         """
         rid = 100
-        # Old flaky history OUTSIDE the 20-day detection window: fails ~1/3.
-        for i, off in enumerate(range(-40, -28)):  # 12 old days (~40-28d ago)
+        for i, off in enumerate(range(-40, -28)):  # old flaky history
             _store(cache, rid, off, "flaky_test" if i % 3 == 0 else None)
             rid += 1
-        # Recent window: one green day, then a single blip.
         _store(cache, rid, 0)
         rid += 1
         _store(cache, rid, 1, "flaky_test")
 
         result = compute_blame(cache, mock_client, days=20)  # excludes old days
         rec = next(r for r in result if r["test_name"] == "flaky_test")
-        assert rec["post_onset_rate"] == 1.0  # naive windowed rate says "durable"
-        assert rec["confidence"] == "low", rec  # ...but prior knows it's a flake
-        assert rec["p0_hat"] > 0.1
+        assert rec["post_onset_rate"] == 0.0  # no run after the onset yet
+        assert rec["confidence"] == "unknown", rec
+
+    def test_onset_is_the_latest_green_to_red_switch(self, cache, mock_client):
+        """An old one-off failure does not set the onset of a later break."""
+        rid = 100
+        test = "t in tests/unit/foo.tcl"
+        # fail, 3 green, fail, 2 green, then red from here on
+        for off, fails in enumerate([1, 0, 0, 0, 1, 0, 0, 1, 1, 1]):
+            _store(cache, rid, off, test if fails else None)
+            rid += 1
+
+        (rec,) = compute_blame(cache, mock_client, days=60)
+        assert rec["onset_index"] == 7
+        assert rec["last_pass_sha"] == "s106"  # the run before the break
+        assert rec["post_onset_rate"] == 1.0  # the two runs after the onset
+
+    def test_pid_in_a_name_does_not_start_a_new_regression(self, cache, mock_client):
+        """Blame uses the scorecard's cleaned name, so pids do not split a test."""
+        rid = 100
+        for off in range(0, 6):
+            _store(cache, rid, off)
+            rid += 1
+        for n, off in enumerate(range(6, 10)):
+            _store(cache, rid, off, f"Check for memory leaks (pid {4000 + n})")
+            rid += 1
+
+        result = compute_blame(cache, mock_client, days=60)
+        assert [r["test_name"] for r in result] == [
+            "Check for memory leaks (pid <pid>)"
+        ]
+        assert result[0]["post_onset_rate"] == 1.0
