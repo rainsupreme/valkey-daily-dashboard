@@ -171,7 +171,8 @@ class TestSyncOrchestration:
         ]
         # The failed job's log contains a recognisable failure pattern
         client.get_job_log.return_value = (
-            "[err]: some_test in tests/unit.tcl\nExpected OK but got ERR\n"
+            "[err]: some_test in tests/unit.tcl\n"
+            "*** [err]: some_test in tests/unit.tcl\n"
         )
 
         svc = OnCallService(client, cache)

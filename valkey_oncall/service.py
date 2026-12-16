@@ -229,7 +229,11 @@ class OnCallService:
             return []
 
         job_name = self._cache.get_job_name(job_id)
-        failures = parse_job_log(raw_log, job_name=job_name)
+        failures = parse_job_log(
+            raw_log,
+            job_name=job_name,
+            failed_step=self._cache.get_job_failed_step(job_id),
+        )
         if failures:
             failure_dicts = [
                 {

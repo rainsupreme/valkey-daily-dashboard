@@ -122,6 +122,14 @@ _CRASH_BUCKET = re.compile(r": server crash$")
 _UNATTRIBUTED = re.compile(r"unattributed failure$")
 
 
+# The detector keys a valgrind report with no error line by its banner.
+_BANNER_KEY = re.compile(
+    r"Valgrind error: ==(?:\d+|<pid>)== Memcheck, a memory error detector$"
+)
+# Kinds of row the dashboard adds on purpose; see log_parser's docstring.
+_EXTENSIONS = ("sentinel", "valgrind", "unattributed")
+
+
 def compare(logs: Path, ci_agent: Path) -> Dict:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     sys.path.insert(1, str(ci_agent))
@@ -148,8 +156,12 @@ def compare(logs: Path, ci_agent: Path) -> Dict:
         named = dict(dashboard_names(parser, raw, api))
         dash = sorted(named)
         kinds = {n: named[n] for n in named}
+        core = [n for n in dash if kinds[n] not in _EXTENSIONS]
+        det_core = [n for n in det_clean if not _BANNER_KEY.search(n)]
         if dash == det_clean:
             verdict = "match"
+        elif core == det_core:
+            verdict = "intended"
         elif not det_clean:
             verdict = "dashboard-only"
         elif not dash:
@@ -174,14 +186,6 @@ def compare(logs: Path, ci_agent: Path) -> Dict:
 
 def _valgrind_keys(rows: List[Dict], side: str) -> Set[str]:
     return {n for r in rows for n in r[side] if _VALGRIND.search(n)}
-
-
-# The detector keys a valgrind report with no error line by its banner.
-_BANNER_KEY = re.compile(
-    r"Valgrind error: ==(?:\d+|<pid>)== Memcheck, a memory error detector$"
-)
-# Kinds of row the dashboard adds on purpose; see log_parser's docstring.
-_EXTENSIONS = ("sentinel", "valgrind", "unattributed")
 
 
 def name_level(rows: List[Dict]) -> Dict:
@@ -215,6 +219,9 @@ def summarize(rows: List[Dict]) -> Dict:
         "failed_jobs": total,
         "verdicts": dict(counts),
         "match_rate": round(counts["match"] / total, 4) if total else None,
+        "match_or_intended_rate": (
+            round((counts["match"] + counts["intended"]) / total, 4) if total else None
+        ),
         "names": name_level(rows),
         "dashboard_rows": len(dash_names),
         "dashboard_crash_rows": sum(1 for n in dash_names if _CRASH_BUCKET.search(n)),
@@ -244,6 +251,10 @@ def render(result: Dict) -> str:
     s = result["summary"]
     out += ["", f"failed jobs: {s['failed_jobs']}", f"verdicts: {s['verdicts']}"]
     out.append(f"match rate (whole job, same set of names): {s['match_rate']}")
+    out.append(
+        "match or intended difference (sentinel, valgrind context, "
+        f"unattributed rows only): {s['match_or_intended_rate']}"
+    )
     out.append(f"names: {s['names']}")
     out.append(
         f"dashboard rows: {s['dashboard_rows']} (crash bucket "

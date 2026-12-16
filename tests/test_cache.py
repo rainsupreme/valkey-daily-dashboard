@@ -132,6 +132,24 @@ class TestCacheJobs:
         all_jobs = cache.query_jobs(1)
         assert len(all_jobs) == 2
 
+    def test_get_job_failed_step(self, temp_db_path: str) -> None:
+        cache = Cache(temp_db_path)
+        cache.store_runs([_sample_run(1)])
+        steps = [
+            {"name": "Set up job", "conclusion": "success"},
+            {"name": "Install packages", "conclusion": "failure"},
+        ]
+        cache.store_jobs(
+            1,
+            [
+                _sample_job(100, raw_json=json.dumps({"steps": steps})),
+                _sample_job(101),
+            ],
+        )
+        assert cache.get_job_failed_step(100) == "Install packages"
+        assert cache.get_job_failed_step(101) == ""
+        assert cache.get_job_failed_step(999) == ""
+
     def test_query_jobs_failed_only(self, temp_db_path: str) -> None:
         cache = Cache(temp_db_path)
         cache.store_runs([_sample_run(1)])

@@ -28,27 +28,6 @@ _TCL_ERR_GHA_TIMESTAMP = """\
 """
 
 
-class TestTclErrWithGHATimestamp:
-    """[err] lines prefixed with GitHub Actions timestamps."""
-
-    def test_faster_failover(self) -> None:
-        failures = parse_job_log(_TCL_ERR_GHA_TIMESTAMP)
-        assert len(failures) >= 1
-        f = failures[0]
-        assert "The best replica can initiate an election immediately" in f.test_name
-        assert "faster-failover.tcl" in f.test_name
-        assert "log message" in f.error_summary
-
-    def test_timestamp_stripping_does_not_lose_content(self) -> None:
-        """The error detail after [err] should still be captured."""
-        failures = parse_job_log(_TCL_ERR_GHA_TIMESTAMP)
-        assert any(
-            "Successful partial resynchronization" in f.error_summary
-            or "log message" in f.error_summary
-            for f in failures
-        )
-
-
 # ---------------------------------------------------------------------------
 # 2. Tcl [err] with GHA timestamps — replication test
 # Source: job from run 23803833154 (fix-rdma-io-threads, 2026-03-31)
@@ -61,17 +40,6 @@ _TCL_ERR_REPLICATION = """\
 2026-03-31T15:02:19.5644773Z rdb child didn't terminate
 2026-03-31T15:02:19.7217411Z === () Starting server on 127.0.0.1:21815 ok
 """
-
-
-class TestTclErrReplication:
-    """[err] from a replication test with GHA timestamps."""
-
-    def test_diskless_replication(self) -> None:
-        failures = parse_job_log(_TCL_ERR_REPLICATION)
-        assert len(failures) == 1
-        assert "diskless no replicas drop during rdb pipe" in failures[0].test_name
-        assert "replication.tcl" in failures[0].test_name
-        assert "rdb child" in failures[0].error_summary
 
 
 # ---------------------------------------------------------------------------
@@ -130,13 +98,6 @@ I/O error reading reply
 class TestTclExceptionMaxmemory:
     """[exception] with stack trace containing test name in procedure call."""
 
-    def test_extracts_test_name_from_proc_call(self) -> None:
-        failures = parse_job_log(_TCL_EXCEPTION_MAXMEMORY)
-        assert len(failures) == 1
-        f = failures[0]
-        assert "slave buffer are counted correctly" in f.test_name
-        assert "maxmemory.tcl" in f.test_name
-
     def test_error_summary_has_io_error(self) -> None:
         failures = parse_job_log(_TCL_EXCEPTION_MAXMEMORY)
         assert "I/O error reading reply" in failures[0].error_summary
@@ -178,15 +139,6 @@ MOVED 1 127.0.0.1:24196
 
 class TestTclExceptionMoved:
     """[exception] with MOVED error — test name has $type variable."""
-
-    def test_extracts_test_name_stripping_type_variable(self) -> None:
-        failures = parse_job_log(_TCL_EXCEPTION_MOVED)
-        assert len(failures) == 1
-        f = failures[0]
-        # Should have the test name with $type stripped
-        assert "New non-empty replica reports zero repl offset" in f.test_name
-        # $type should be stripped from the display name
-        assert "$type" not in f.test_name
 
     def test_error_summary_has_moved(self) -> None:
         failures = parse_job_log(_TCL_EXCEPTION_MOVED)
@@ -247,14 +199,6 @@ error writing "sock556845bd7480": connection timed out
 class TestTclExceptionMemefficiency:
     """[exception] with foreach-parameterized test name."""
 
-    def test_extracts_parameterized_test_name(self) -> None:
-        failures = parse_job_log(_TCL_EXCEPTION_MEMEFFICIENCY)
-        assert len(failures) == 1
-        f = failures[0]
-        # Should use the test "..." name since proc call is foreach
-        assert "Memory efficiency" in f.test_name
-        assert "memefficiency.tcl" in f.test_name
-
     def test_error_summary_has_connection_timeout(self) -> None:
         failures = parse_job_log(_TCL_EXCEPTION_MEMEFFICIENCY)
         assert "connection timed out" in failures[0].error_summary
@@ -310,19 +254,6 @@ class TestGHAErrorFallback:
         b = parse_job_log(log2, job_name="test-valgrind-test")
         assert a[0].test_name == b[0].test_name
 
-    def test_not_used_when_other_patterns_match(self) -> None:
-        """##[error] should NOT add a bucket when a real test already matched."""
-        log = (
-            "2026-04-01T00:00:00.0000000Z [err]: Some test in tests/unit/foo.tcl\n"
-            "2026-04-01T00:00:00.0000001Z some error detail\n"
-            "2026-04-01T00:00:01.0000000Z ##[error]Process completed with exit code 1.\n"
-        )
-        failures = parse_job_log(log, job_name="some-job")
-        # Should only have the [err] failure, not an unattributed bucket.
-        assert len(failures) == 1
-        assert "Some test" in failures[0].test_name
-        assert "unattributed" not in failures[0].test_name
-
 
 # ---------------------------------------------------------------------------
 # 7. Mixed: [err] + [exception] in same log should not duplicate
@@ -338,17 +269,6 @@ _MIXED_ERR_AND_EXCEPTION = """\
 2026-04-01T00:00:01.0000004Z "test "Test B" {"
 2026-04-01T00:00:01.0000005Z     (file "tests/unit/b.tcl" line 10)
 """
-
-
-class TestMixedPatterns:
-    """Log with both [err] and [exception] should capture both."""
-
-    def test_captures_both_err_and_exception(self) -> None:
-        failures = parse_job_log(_MIXED_ERR_AND_EXCEPTION)
-        names = {f.test_name for f in failures}
-        assert any("Test A" in n for n in names)
-        assert any("Test B" in n for n in names)
-        assert len(failures) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -427,15 +347,6 @@ class TestTimeoutClientsStateNoise:
             "clients state report follows" not in f.test_name.lower() for f in failures
         )
 
-    def test_timeout_still_recorded_as_unattributed(self) -> None:
-        # A TIMEOUT is a real failure signal, so it is not lost — when the
-        # real test can't be resolved it becomes the per-job bucket.
-        failures = parse_job_log(
-            _TIMEOUT_CLIENTS_STATE_UNRESOLVABLE, job_name="test-sanitizer-address"
-        )
-        assert len(failures) == 1
-        assert failures[0].test_name == "test-sanitizer-address: unattributed failure"
-
 
 # 10b. A bare pid token must never surface as a standalone "test".
 _TIMEOUT_BARE_PID = """\
@@ -468,24 +379,6 @@ assertion:Process 15868 (valkey-server) generated signal 6
     invoked from within
 "uplevel 1 $code"
 """
-
-
-class TestExceptionVolatilePid:
-    """Unresolvable [exception] names must scrub volatile pids to aggregate."""
-
-    def test_pid_normalized_out_of_exception_name(self) -> None:
-        failures = parse_job_log(_EXCEPTION_VOLATILE_PID, job_name="test-macos")
-        assert len(failures) == 1
-        name = failures[0].test_name
-        assert "15868" not in name  # raw pid must be gone
-        assert "<pid>" in name  # normalized placeholder present
-
-    def test_different_pids_aggregate_to_same_name(self) -> None:
-        a = parse_job_log(_EXCEPTION_VOLATILE_PID, job_name="test-macos")
-        b = parse_job_log(
-            _EXCEPTION_VOLATILE_PID.replace("15868", "22991"), job_name="test-macos"
-        )
-        assert a[0].test_name == b[0].test_name
 
 
 # ---------------------------------------------------------------------------
@@ -557,54 +450,3 @@ Total test duration: 242 seconds
 WARNING 1 test(s) failed.
 ##[error]Process completed with exit code 1.
 """
-
-
-class TestServerCrashBucket:
-    """Crash with no attributable test -> distinct per-job 'server crash' bucket."""
-
-    def test_crash_becomes_server_crash_bucket(self) -> None:
-        fs = parse_job_log(
-            _SERVER_CRASH_NO_TEST, job_name="test-sanitizer-address (clang)"
-        )
-        assert len(fs) == 1
-        assert fs[0].test_name == "test-sanitizer-address (clang): server crash"
-        assert "unattributed" not in fs[0].test_name
-        # signal surfaced in the error detail
-        assert "signal: 11" in fs[0].error_summary
-
-    def test_crash_bucket_without_job_name(self) -> None:
-        fs = parse_job_log(_SERVER_CRASH_NO_TEST)
-        assert fs[0].test_name == "server crash"
-
-    def test_attributed_test_takes_precedence_over_crash(self) -> None:
-        # A crash that DID produce an [err] stays attributed to the test.
-        log = (
-            _SERVER_CRASH_NO_TEST
-            + "[err]: some real test in tests/unit/foo.tcl\nboom\n"
-        )
-        fs = parse_job_log(log, job_name="test-x")
-        names = {f.test_name for f in fs}
-        assert "some real test in tests/unit/foo.tcl" in names
-        assert "test-x: server crash" not in names
-
-    def test_reports_last_fatal_crash_not_earlier_benign(self) -> None:
-        # Real logs may contain an earlier intentional crash-test (signal 6)
-        # that passes, then the actual fatal crash (signal 11) that ends the
-        # run. The detail must report the fatal (last) one, with its address.
-        log = (
-            "Testing unit/other\n"
-            "999:M 29 Jun 2026 00:00:00.000 # valkey crashed by signal: 6, si_code: 0\n"
-            "999:M 29 Jun 2026 00:00:00.000 # Accessing address: 0xdead\n"
-            "[ok]: DEBUG SEGFAULT / crash log format (5 ms)\n"
-            "135168:X 29 Jun 2026 01:04:42.191 # valkey crashed by signal: 11, si_code: 0\n"
-            "135168:X 29 Jun 2026 01:04:42.191 # Accessing address: 0x3e90002178f\n"
-            "135168:X 29 Jun 2026 01:04:42.191 # Killed by PID: 137103, UID: 1001\n"
-            "WARNING 1 test(s) failed.\n"
-            "##[error]Process completed with exit code 1.\n"
-        )
-        fs = parse_job_log(log, job_name="test-sanitizer-address (clang)")
-        assert len(fs) == 1
-        assert fs[0].test_name == "test-sanitizer-address (clang): server crash"
-        assert "signal: 11" in fs[0].error_summary
-        assert "0x3e90002178f" in fs[0].error_summary
-        assert "signal: 6" not in fs[0].error_summary

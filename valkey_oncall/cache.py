@@ -79,7 +79,7 @@ _MIGRATIONS = [
 
 # Bump this when log_parser.py changes produce different test_name values.
 # On mismatch, test_failures and parse_status are wiped and re-parsed.
-PARSER_VERSION = 7
+PARSER_VERSION = 8
 
 
 def _now_iso() -> str:
@@ -304,6 +304,22 @@ class Cache:
             "SELECT name FROM jobs WHERE job_id = ?", (job_id,)
         ).fetchone()
         return row["name"] if row else None
+
+    def get_job_failed_step(self, job_id: int) -> str:
+        """Name of the first failed step of *job_id*, or "" when unknown."""
+        row = self._conn.execute(
+            "SELECT raw_json FROM jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if not row:
+            return ""
+        try:
+            steps = json.loads(row["raw_json"]).get("steps") or []
+        except (ValueError, AttributeError):
+            return ""
+        for step in steps:
+            if step.get("conclusion") in ("failure", "timed_out"):
+                return step.get("name", "")
+        return ""
 
     def query_jobs(self, run_id: int, failed_only: bool = False) -> List[Dict]:
         clauses = ["run_id = ?"]

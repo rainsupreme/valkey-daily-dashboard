@@ -1,99 +1,47 @@
 """Log parser for Valkey CI job logs.
 
-Extracts test failure information from Valkey's Tcl test framework output,
-Google Test (gtest) unit test output, sentinel/cluster test output, and
-Tcl exception stack traces.
+Names a failed job's failures the way the Test Failure Detector in
+valkey-io/valkey-ci-agent does, so a row here and an issue there share an id.
+The reading is a port of ``scripts/test_failure_detector/job_failures.py`` and
+``scripts/common/valkey_ci.py`` (valkey-ci-agent at 89e3c71): the closing
+``*** [status]: ...`` summary of ``runtest``, ``[exception]:`` lines, failed
+Google Test cases, reply-schema validator errors, and valgrind or sanitizer
+reports. ``tools/parity_harness.py`` runs both readers over real logs and
+lists any job where the names differ.
 
-GitHub Actions prepends ISO timestamps to every log line
-(e.g. ``2026-04-01T01:05:06.5089664Z ``).  The parser strips these before
-applying patterns.
+Where this parser goes beyond the detector, ``TestFailure.kind`` says so:
+
+* ``sentinel``: a failed sentinel or legacy-cluster test, which the detector
+  reports as unexplained.
+* ``unattributed``: a failed job that printed no cause, kept as one row per
+  job so it stays visible. The detector lists these as unexplained.
+
+A job that failed in a setup step (installing packages, checking out,
+uploading results) gets no row.
 """
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from valkey_oncall.weekly import parse_branch_job
 
 
 @dataclass
 class TestFailure:
-    """A single test failure extracted from a CI job log."""
+    """A single failure extracted from a CI job log."""
 
     test_name: str
     error_summary: str
     log_lines: str
+    kind: str = "test"
 
 
 # ---------------------------------------------------------------------------
-# Timestamp stripping
-# ---------------------------------------------------------------------------
-
-# GitHub Actions timestamp prefix: "2026-04-01T01:05:06.5089664Z "
-_GHA_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s?")
-
-
-def _strip_timestamps(raw_log: str) -> str:
-    """Remove GitHub Actions timestamp prefixes from every line."""
-    return "\n".join(_GHA_TIMESTAMP_RE.sub("", line) for line in raw_log.splitlines())
-
-
-# ---------------------------------------------------------------------------
-# Regex patterns for Valkey CI log formats
-# ---------------------------------------------------------------------------
-
-# Tcl test framework: "[err]: <test_name> in <file>"
-# This appears inline during test execution.
-_TCL_ERR_RE = re.compile(r"^\[err\]:\s*(.+?)\s+in\s+(tests/.+\.tcl)\s*$", re.MULTILINE)
-
-# Summary lines at the end: "*** [err]: <test_name> in <file>"
-_SUMMARY_ERR_RE = re.compile(
-    r"^\*\*\*\s+\[err\]:\s*(.+?)\s+in\s+(tests/.+\.tcl)\s*$", re.MULTILINE
-)
-
-# Timeout marker: "[TIMEOUT]: ..."
-_TIMEOUT_RE = re.compile(r"^\[TIMEOUT\]:\s*(.+)", re.MULTILINE)
-
-# Timeout summary: "*** [TIMEOUT]: test_name in tests/file.tcl"
-_SUMMARY_TIMEOUT_RE = re.compile(
-    r"^\*\*\*\s+\[TIMEOUT\]:\s*(.+?)\s+in\s+(tests/.+\.tcl)\s*$", re.MULTILINE
-)
-
-# In-progress client line after timeout: "sock<hex> => (IN PROGRESS) test_name"
-_IN_PROGRESS_RE = re.compile(
-    r"^sock[0-9a-f]+\s+=>\s+\(IN PROGRESS\)\s+(.+)", re.MULTILINE
-)
-
-# Google Test failure marker: "[  FAILED  ] TestSuite.TestName"
-_GTEST_FAILED_RE = re.compile(r"^\[\s+FAILED\s+\]\s+(\S+)", re.MULTILINE)
-
-# Sentinel / cluster test "FAILED:" lines
-_SENTINEL_FAILED_RE = re.compile(r"^(.+?):\s*FAILED:\s*(.+)", re.MULTILINE)
-
-# Tcl exception: "[exception]: Executing test client: <message>"
-_TCL_EXCEPTION_RE = re.compile(r"^\[exception\]:\s*(.+)", re.MULTILINE)
-
-# Tcl file reference in stack trace: '(file "tests/unit/foo.tcl" line 123)'
-_TCL_FILE_REF_RE = re.compile(r'\(file\s+"(tests/.+?\.tcl)"\s+line\s+\d+\)')
-
-# Tcl test name in stack trace: 'test "test name here" {' or '"test "name" {'
-_TCL_STACK_TEST_RE = re.compile(r'(?:^"|^)test\s+"([^"]+)"', re.MULTILINE)
-
-# Tcl procedure call with test name: 'test_slave_buffers {name here} args'
-_TCL_PROC_CALL_RE = re.compile(r'^"?(\w+)\s+\{([^}]+)\}', re.MULTILINE)
-
-# GitHub Actions error annotation: "##[error]Process completed with exit code N"
-_GHA_ERROR_RE = re.compile(r"^##\[error\](.+)", re.MULTILINE)
-
-# Valkey crash log signature: "# valkey 255.255.255 crashed by signal: 11, si_code: 0"
-_CRASH_RE = re.compile(r"crashed by signal:\s*(\d+)")
-_CRASH_ADDR_RE = re.compile(r"Accessing address:\s*(\S+)")
-
-
-# ---------------------------------------------------------------------------
-# Noise filtering / normalization (issue #1)
+# Noise filtering / normalization
 # ---------------------------------------------------------------------------
 
 # Generic CI-runner banners that are never a test identity. Matched
@@ -170,366 +118,339 @@ def sanitize_cached_failure(test_name: str) -> Optional[str]:
     return cleaned
 
 
-def _context_window(lines: List[str], center: int, radius: int = 5) -> str:
-    """Return a window of *radius* lines around *center*, joined."""
-    start = max(0, center - radius)
-    end = min(len(lines), center + radius + 1)
-    return "\n".join(lines[start:end])
+# ---------------------------------------------------------------------------
+# Reading the log (ported from the detector, see the module docstring)
+# ---------------------------------------------------------------------------
+
+_LOG_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_SUMMARY_RE = re.compile(r"^\*\*\* \[(?P<status>[A-Za-z]+)\]: (?P<data>.+)$")
+_TEST_IN_FILE_RE = re.compile(r"^(?P<name>.+) in (?P<file>tests/\S+\.tcl)$")
+# A test client that times out outside a test is reported by its state, not a
+# test name. Those change every run, so the failure is keyed by one stable name.
+_CLIENT_STATE_RE = re.compile(r"^(?:pid:\d+|port \d+|ASSIGNED: .*|SLEEPING\b.*)$")
+FILE_TIMEOUT_TEST_NAME = "test client timed out"
+_EXCEPTION_RE = re.compile(r"^\[exception\]: (?P<data>.+)$")
+_TCL_FRAME_RE = re.compile(r"^\s*in \S+ at (?P<file>tests/\S+\.tcl):\d+$")
+_TCL_FILE_FRAME_RE = re.compile(r'^\s*\(file "(?P<file>tests/\S+\.tcl)" line \d+\)$')
+_TCL_TEST_INVOCATION_RE = re.compile(r'^"test \{(?P<name>.+)\} \{$')
+_TEST_START_RE = re.compile(
+    r"^### Starting test (?P<name>.+) in (?P<file>tests/\S+\.tcl)$"
+)
+_TCL_FRAMEWORK_RE = re.compile(r"^tests/(?:support/|helpers/|test_helper\.tcl$)")
+_LOG_BOUNDARY_RE = re.compile(
+    r"^(?:##\[|\[(?:ok|err|exception|TIMEOUT|skip|ignore)\]:|\*\*\* |Killing still running)"
+)
+_EXCEPTION_LINES = 200
+_REPORT_RE = re.compile(r"^(?P<kind>Valgrind error|Sanitizer error):")
+_VALGRIND_ERROR_RE = re.compile(
+    r"^==\d+== (?P<error>(?:Invalid|Mismatched|Conditional jump|Use of uninitialised|Syscall param|"
+    r"Source and destination overlap|Argument|Warning:)[^\n]*|[\d,]+ (?:\([^)]*\) )?bytes in [\d,]+ blocks are "
+    r"(?:definitely|possibly) lost)"
+)
+_ALLOCATOR_FRAME_RE = re.compile(
+    r"^(?:(?:c|m|re)alloc|operator new.*|z\w*alloc\w*|je_\w+)$"
+)
+_VALGRIND_FRAME_RE = re.compile(
+    r"^==\d+==\s+(?:at|by) 0x[0-9A-Fa-f]+: (?P<function>[^\s(]+)"
+)
+_SANITIZER_ERROR_RE = re.compile(
+    r"(?P<error>ERROR: \w+Sanitizer: [\w-]+|runtime error: .+)"
+)
+_SANITIZER_FRAME_RE = re.compile(r"^\s*#\d+ 0x[0-9a-f]+ in (?P<function>\S+)")
+_REPORT_FRAMES = 3
+_REPORT_LINES = 400
+_REPLY_SCHEMA_ERROR_RE = re.compile(
+    r"^JSON schema validation error on \S+: (?P<error>.+)$"
+)
+_REPLY_SCHEMA_ARGV_RE = re.compile(r"^argv: (?P<argv>\[.*\])$")
+_REPLY_SCHEMA_RESPONSE_RE = re.compile(r"^Response: (?P<response>.+)$")
+_REPLY_SCHEMA_LINES = 20
+_LEAK_CHECK_RE = re.compile(r"^Check for memory leaks\b")
+# Steps that prepare the runner rather than build or test the repository.
+_SETUP_STEP_RE = re.compile(
+    r"^(?:set up job|initialize containers|complete job|stop containers|run actions/|post )"
+    r"|\b(?:install|checkout|cache|upload|prep|testprep|libbacktrace)\b",
+    re.IGNORECASE,
+)
+_GTEST_RUN_RE = re.compile(r"^\[ RUN      \] (?P<test>\S+)$")
+_GTEST_FAILED_RE = re.compile(
+    r"^\[  FAILED  \] (?P<test>[^,\s]+)(?:, where .*)? \(\d+ ms\)$"
+)
+_GTEST_LOCATION_RE = re.compile(
+    r"^(?P<file>[\w./-]+\.(?:c|cc|cpp|h|hpp)):\d+: Failure$"
+)
+# The sentinel and legacy cluster harnesses report ``09:24:21> <name>: FAILED``.
+_INSTANCE_FAILURE_RE = re.compile(r"^\d\d:\d\d:\d\d> (?P<name>.+?): FAILED\b")
+
+_Finding = Tuple[str, str, str, str]  # status, data, error, kind
 
 
-def _find_line_index(lines: List[str], substring: str) -> int:
-    """Return the index of the first line containing *substring*, or -1."""
-    for i, line in enumerate(lines):
-        if substring in line:
-            return i
-    return -1
+def _strip_log_prefix(line: str) -> str:
+    return _LOG_TIMESTAMP_RE.sub("", _ANSI_RE.sub("", line)).strip()
 
 
-def _extract_error_block(lines: List[str], start: int) -> str:
-    """Extract the error detail lines following a failure marker.
+def _test_in_file(data: str) -> Optional[Tuple[str, str]]:
+    match = _TEST_IN_FILE_RE.match(data)
+    if match is None:
+        return None
+    name = match.group("name")
+    if _CLIENT_STATE_RE.fullmatch(name):
+        name = FILE_TIMEOUT_TEST_NAME
+    return name, match.group("file")
 
-    Collects non-empty lines after *start* until we hit another status
-    marker (``[ok]``, ``[err]``, ``[skip]``, ``Passed``, ``Testing``,
-    or a blank line after content).
-    """
-    detail_lines: List[str] = []
-    # Status markers that signal the start of a new test result
-    stop_markers = (
-        "[ok]",
-        "[err]",
-        "[skip]",
-        "[ignore]",
-        "[TIMEOUT]",
-        "Passed ",
-        "Testing ",
-        "*** [",
-    )
-    for line in lines[start + 1 :]:
-        stripped = line.strip()
-        if not stripped:
-            # Allow one blank line, but stop on a second consecutive blank
-            if detail_lines and not detail_lines[-1].strip():
-                break
-            detail_lines.append(line)
+
+def _gtest_failure(line: str) -> Optional[str]:
+    match = _GTEST_FAILED_RE.match(line)
+    return match.group("test") if match else None
+
+
+def _gtest_file_of(test: str, before: List[str]) -> str:
+    """Base name of the file of ``test``'s first failed assertion, or ""."""
+    file = ""
+    for line in reversed(before):
+        run = _GTEST_RUN_RE.match(line)
+        if run and run.group("test") == test:
+            break
+        location = _GTEST_LOCATION_RE.match(line)
+        if location:
+            file = location.group("file").rsplit("/", 1)[-1]
+    return file
+
+
+def _gtest_cause(test: str, before: List[str]) -> str:
+    file = _gtest_file_of(test, before)
+    return f"Unit test {test} failed in {file}" if file else f"Unit test {test} failed"
+
+
+def _exception_location(following: List[str]) -> str:
+    in_stack = False
+    for line in following:
+        frame = _TCL_FRAME_RE.match(line) or _TCL_FILE_FRAME_RE.match(line)
+        if frame is not None:
+            in_stack = True
+            if not _TCL_FRAMEWORK_RE.match(frame.group("file")):
+                return frame.group("file")
             continue
-        if any(stripped.startswith(m) for m in stop_markers):
+        if in_stack or _LOG_BOUNDARY_RE.match(line):
             break
-        detail_lines.append(line)
-        # Cap at a reasonable number of lines
-        if len(detail_lines) > 30:
+    return ""
+
+
+def _exception_test(
+    before: List[str], following: List[str], file: str
+) -> Optional[Tuple[str, str]]:
+    name = ""
+    for line in following:
+        match = _TCL_TEST_INVOCATION_RE.match(line)
+        if match:
+            name = match.group("name")
             break
-    # Trim trailing blank lines
-    while detail_lines and not detail_lines[-1].strip():
-        detail_lines.pop()
-    return "\n".join(detail_lines)
+        if _LOG_BOUNDARY_RE.match(line):
+            break
+    if not name:
+        return None
+    if file:
+        return name, file
+    for line in reversed(before):
+        match = _TEST_START_RE.match(line)
+        if match and match.group("name") == name:
+            return name, match.group("file")
+    return None
 
 
-def parse_job_log(raw_log: str, job_name: Optional[str] = None) -> List[TestFailure]:
-    """Parse a raw CI job log and return extracted test failures.
+def _reply_schema_command(argv: List[object]) -> str:
+    tokens = [str(value) for value in argv]
+    if not tokens:
+        return ""
+    command = tokens[0].upper()
+    if len(tokens) < 2:
+        return command
+    with_subcommand = {
+        "ACL", "CLIENT", "CLUSTER", "COMMAND", "CONFIG", "DEBUG", "FUNCTION",
+        "MEMORY", "MODULE", "SCRIPT", "SENTINEL", "XGROUP",
+    }  # fmt: skip
+    if command not in with_subcommand:
+        return command
+    command += f" {tokens[1].upper()}"
+    if command == "CONFIG SET" and len(tokens) >= 3:
+        command += f" {tokens[2]}"
+    return command
 
-    Handles:
-    * Valkey Tcl test framework ``[err]`` markers
-    * End-of-run ``*** [err]`` summary lines
-    * ``[TIMEOUT]`` markers
-    * Google Test ``[  FAILED  ]`` markers
-    * Sentinel/cluster ``FAILED:`` lines
-    * Tcl ``[exception]`` stack traces with file references
-    * A per-job "unattributed failure" fallback when the log clearly failed
-      but no test name could be extracted (see issue #1)
 
-    *job_name*, when provided, is used to key the unattributed-failure
-    fallback bucket so those failures aggregate per job across days instead
-    of splitting on a volatile runner message.
+def _reply_schema_cause(error: str, following: List[str]) -> str:
+    argv: List[object] = []
+    response = ""
+    for line in following:
+        match = _REPLY_SCHEMA_ARGV_RE.match(line)
+        if match:
+            try:
+                value = ast.literal_eval(match.group("argv"))
+            except (SyntaxError, ValueError):
+                value = []
+            if isinstance(value, list):
+                argv = value
+        else:
+            match = _REPLY_SCHEMA_RESPONSE_RE.match(line)
+            if match:
+                response = match.group("response").strip()
+        if argv and response:
+            break
+    command = _reply_schema_command(argv)
+    cause = (
+        f"Reply schema validation failed{f' for {command}' if command else ''}: {error}"
+    )
+    if response:
+        cause += f" (response: {response[:160]})"
+    return cause
 
-    Returns an empty list when no recognisable failure patterns are found.
+
+def _report_cause(kind: str, first: str, following: List[str]) -> Optional[str]:
+    """``<kind>: <first error> at <frames>`` from the report, or None.
+
+    None when the report names no error: valgrind prints only its banner when
+    the server is killed.
+    """
+    report = [first[len(kind) + 1 :].strip()]
+    for line in following:
+        if _SUMMARY_RE.match(line):
+            break
+        report.append(line)
+    if kind == "Valgrind error":
+        error_re, frame_re = _VALGRIND_ERROR_RE, _VALGRIND_FRAME_RE
+    else:
+        error_re, frame_re = _SANITIZER_ERROR_RE, _SANITIZER_FRAME_RE
+    for index, line in enumerate(report):
+        error = error_re.search(line)
+        if error is None:
+            continue
+        stack = [
+            frame.group("function")
+            for frame in map(frame_re.match, report[index + 1 : index + 30])
+            if frame
+        ]
+        while len(stack) > 1 and _ALLOCATOR_FRAME_RE.search(stack[0]):
+            stack.pop(0)
+        frames = stack[:_REPORT_FRAMES]
+        return f"{kind}: {error.group('error').strip()}" + (
+            f" at {' < '.join(frames)}" if frames else ""
+        )
+    return None
+
+
+def _findings(plain: List[str]) -> List[_Finding]:
+    lines: List[_Finding] = []
+    for index, line in enumerate(plain):
+        match = _SUMMARY_RE.match(line)
+        if match:
+            data = match.group("data").strip()
+            kind = "test"
+            report = _REPORT_RE.match(data)
+            if report:
+                kind = "cause"
+                cause = _report_cause(
+                    report.group("kind"),
+                    data,
+                    plain[index + 1 : index + 1 + _REPORT_LINES],
+                )
+                if cause is not None:
+                    data = cause
+            lines.append((match.group("status"), data, "", kind))
+            continue
+        match = _EXCEPTION_RE.match(line)
+        if match:
+            before = plain[max(0, index - _EXCEPTION_LINES) : index]
+            following = plain[index + 1 : index + 1 + _EXCEPTION_LINES]
+            where = _exception_location(following)
+            message = match.group("data").strip() + (f" at {where}" if where else "")
+            test = _exception_test(before, following, where)
+            if test:
+                lines.append(
+                    (
+                        "err",
+                        f"{test[0]} in {test[1]}",
+                        f"[exception]: {message}",
+                        "test",
+                    )
+                )
+            else:
+                lines.append(("exception", message, "", "cause"))
+            continue
+        unit_test = _gtest_failure(line)
+        if unit_test is not None:
+            lines.append(("err", _gtest_cause(unit_test, plain[:index]), "", "cause"))
+            continue
+        match = _REPLY_SCHEMA_ERROR_RE.match(line)
+        if match:
+            cause = _reply_schema_cause(
+                match.group("error"), plain[index + 1 : index + 1 + _REPLY_SCHEMA_LINES]
+            )
+            lines.append(("err", cause, "", "cause"))
+    return lines
+
+
+def _window(plain: List[str], index: int, radius: int = 8) -> str:
+    return "\n".join(plain[max(0, index - radius) : index + radius + 1])
+
+
+def parse_job_log(
+    raw_log: str, job_name: Optional[str] = None, failed_step: str = ""
+) -> List[TestFailure]:
+    """Parse a raw CI job log and return the failures it shows.
+
+    *job_name* keys the per-job "unattributed failure" row. *failed_step* is
+    the name of the step the job failed in: a job that failed in a setup step
+    and printed no failure gets no row.
+
+    Returns an empty list when the log shows no failure.
     """
     if not raw_log or not raw_log.strip():
         return []
 
-    # Strip GitHub Actions timestamp prefixes so ^-anchored regexes work
-    cleaned = _strip_timestamps(raw_log)
-    lines = cleaned.splitlines()
-    seen: set[str] = set()  # deduplicate by (test_name)
+    plain = [_strip_log_prefix(raw) for raw in raw_log.splitlines()]
     failures: List[TestFailure] = []
+    seen: set = set()
 
-    # Did the log contain *any* failure signal?  Used to decide whether an
-    # unattributed-failure bucket is warranted when no name could be parsed.
-    signal_seen = bool(
-        _TCL_ERR_RE.search(cleaned)
-        or _SUMMARY_ERR_RE.search(cleaned)
-        or _TIMEOUT_RE.search(cleaned)
-        or _SUMMARY_TIMEOUT_RE.search(cleaned)
-        or _TCL_EXCEPTION_RE.search(cleaned)
-        or _SENTINEL_FAILED_RE.search(cleaned)
-        or _GHA_ERROR_RE.search(cleaned)
-        or re.search(r"^\[\s+FAILED\s+\]", cleaned, re.MULTILINE)
-    )
-
-    def _add(test_name: str, error_summary: str, log_lines: str) -> None:
-        key = test_name.strip()
-        if not _is_valid_test_name(key):
+    def add(name: str, summary: str, context: str, kind: str) -> None:
+        name = name.strip()
+        if name in seen or not _is_valid_test_name(name):
             return
-        if key not in seen:
-            seen.add(key)
-            failures.append(
-                TestFailure(
-                    test_name=key,
-                    error_summary=error_summary.strip(),
-                    log_lines=log_lines.strip(),
-                )
-            )
+        seen.add(name)
+        failures.append(TestFailure(name, summary.strip(), context.strip(), kind))
 
-    # 1. Tcl [err] markers (inline during test run)
-    for m in _TCL_ERR_RE.finditer(cleaned):
-        test_name = m.group(1).strip()
-        test_file = m.group(2).strip()
-        full_name = f"{test_name} in {test_file}"
-        idx = _find_line_index(lines, m.group(0).strip())
-        if idx >= 0:
-            error_detail = _extract_error_block(lines, idx)
-            context = _context_window(lines, idx, radius=8)
-        else:
-            error_detail = ""
-            context = m.group(0)
-        _add(full_name, error_detail or test_name, context)
-
-    # 2. Summary *** [err] lines (end-of-run summary)
-    for m in _SUMMARY_ERR_RE.finditer(cleaned):
-        test_name = m.group(1).strip()
-        test_file = m.group(2).strip()
-        full_name = f"{test_name} in {test_file}"
-        idx = _find_line_index(lines, m.group(0).strip())
-        context = _context_window(lines, idx, radius=3) if idx >= 0 else m.group(0)
-        # Only add if not already captured by the inline [err]
-        _add(full_name, test_name, context)
-
-    # 3. TIMEOUT markers
-    #    First pass: collect *** [TIMEOUT] summary lines (have test name + file)
-    timeout_summary_names: set[str] = set()
-    for m in _SUMMARY_TIMEOUT_RE.finditer(cleaned):
-        test_name = m.group(1).strip()
-        test_file = m.group(2).strip()
-        # Strip spawn-timeout pid tokens (not a real test name):
-        #   "pid:NNNNN - tests/file.tcl"  (pid + inline file), or
-        #   "pid:NNNNN"                    (bare pid; file is in group 2)
-        if re.match(r"pid:\d+\s*-\s*", test_name) or re.fullmatch(
-            r"pid:\d+", test_name
+    for status, data, error, kind in _findings(plain):
+        index = next((i for i, line in enumerate(plain) if data in line), 0)
+        context = _window(plain, index)
+        test = _test_in_file(data)
+        if (
+            kind != "test"
+            or test is None
+            or status == "exception"
+            or _LEAK_CHECK_RE.match(data)
         ):
-            test_name = "spawn timeout"
-        full_name = f"{test_name} in {test_file}"
-        timeout_summary_names.add(full_name)
-        idx = _find_line_index(lines, m.group(0).strip())
-        context = _context_window(lines, idx, radius=3) if idx >= 0 else m.group(0)
-        _add(full_name, f"TIMEOUT: {test_name}", context)
-
-    #    Second pass: handle bare [TIMEOUT] markers
-    for m in _TIMEOUT_RE.finditer(cleaned):
-        detail = m.group(1).strip()
-        idx = _find_line_index(lines, m.group(0).strip())
-
-        # If detail is the generic "clients state report follows." message,
-        # look at the next line for "(IN PROGRESS) <real test name>" or "(SPAWNED SERVER)"
-        if "clients state report follows" in detail.lower():
-            if idx >= 0 and idx + 1 < len(lines):
-                next_line = lines[idx + 1]
-                prog_match = _IN_PROGRESS_RE.match(next_line)
-                if prog_match:
-                    detail = prog_match.group(1).strip()
-                else:
-                    # Try (SPAWNED SERVER) pattern: "sock<hex> => (SPAWNED SERVER) pid:N - file"
-                    spawn_match = re.match(
-                        r"sock[0-9a-f]+\s+=>\s+\(SPAWNED SERVER\)\s+pid:\d+\s*-\s*(.+)",
-                        next_line,
-                    )
-                    if spawn_match:
-                        detail = f"spawn timeout in {spawn_match.group(1).strip()}"
-
-        # Bare spawn-timeout marker "pid:NNNNN - tests/file.tcl": attribute to
-        # the file rather than leaking the volatile pid as a "test name".
-        pid_spawn = re.match(r"pid:\d+\s*-\s*(.+)$", detail)
-        if pid_spawn:
-            detail = f"spawn timeout in {pid_spawn.group(1).strip()}"
-
-        # Skip if the *** [TIMEOUT] summary already captured this test
-        if any(detail in name for name in timeout_summary_names):
-            continue
-
-        test_name = detail
-        context = _context_window(lines, idx, radius=5) if idx >= 0 else m.group(0)
-        _add(test_name, f"TIMEOUT: {detail}", context)
-
-    # 4. Google Test [  FAILED  ] markers
-    #    GTest prints a summary block at the end listing all failed tests.
-    #    We want the summary entries, not the inline ones (which duplicate).
-    gtest_summary = False
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        # Detect the GTest summary section
-        if re.match(r"^\[\s+FAILED\s+\]\s+\d+\s+test", stripped):
-            gtest_summary = True
-            continue
-        if gtest_summary and stripped.startswith("[  FAILED  ]"):
-            gm = _GTEST_FAILED_RE.match(stripped)
-            if gm:
-                test_name = gm.group(1).strip()
-                # Remove trailing timing info like " (123 ms)"
-                test_name = re.sub(r"\s*\(\d+\s*ms\)\s*$", "", test_name)
-                context = _context_window(lines, i, radius=3)
-                _add(test_name, f"GTest FAILED: {test_name}", context)
-
-    # If no summary section found, pick up inline [  FAILED  ] markers
-    if not gtest_summary:
-        for m in _GTEST_FAILED_RE.finditer(cleaned):
-            test_name = m.group(1).strip()
-            test_name = re.sub(r"\s*\(\d+\s*ms\)\s*$", "", test_name)
-            if test_name and not re.match(r"^\d+\s+test", test_name):
-                idx = _find_line_index(lines, m.group(0).strip())
-                context = (
-                    _context_window(lines, idx, radius=5) if idx >= 0 else m.group(0)
-                )
-                _add(test_name, f"GTest FAILED: {test_name}", context)
-
-    # 5. Sentinel/cluster "FAILED:" lines
-    for m in _SENTINEL_FAILED_RE.finditer(cleaned):
-        prefix = m.group(1).strip()
-        message = m.group(2).strip()
-        # The prefix often contains a timestamp and test name
-        # e.g. "00:36:47>Master reboot in very short time"
-        # Strip leading timestamps
-        test_name = re.sub(r"^\d{2}:\d{2}:\d{2}\s*>\s*", "", prefix)
-        if not test_name:
-            test_name = message
-        idx = _find_line_index(lines, m.group(0).strip())
-        context = _context_window(lines, idx, radius=8) if idx >= 0 else m.group(0)
-        _add(test_name, message, context)
-
-    # 6. Tcl [exception] stack traces
-    for m in _TCL_EXCEPTION_RE.finditer(cleaned):
-        error_msg = m.group(1).strip()
-        idx = _find_line_index(lines, m.group(0).strip())
-        test_file = ""
-        test_name_from_stack = ""
-        if idx >= 0:
-            stack_window = lines[idx : min(idx + 60, len(lines))]
-            stack_text = "\n".join(stack_window)
-
-            # Look for file reference
-            file_match = _TCL_FILE_REF_RE.search(stack_text)
-            if file_match:
-                test_file = file_match.group(1)
-
-            # Look for test name in the stack trace.
-            # Strategy: find the procedure call line just before the
-            # (file "...") reference — that has the resolved test name.
-            # e.g. 'test_slave_buffers {slave buffer are counted correctly} 1000000 10 0 1'
-            #       ^^^ procedure        ^^^ test name in braces
-            # Skip Tcl control structures (foreach, if, while, etc.)
-            _TCL_CONTROL = {
-                "foreach",
-                "if",
-                "while",
-                "for",
-                "switch",
-                "start_server",
-                "cluster_setup",
-            }
-            if test_file:
-                # Find the line index of the file reference within the window
-                for wi, wline in enumerate(stack_window):
-                    if test_file in wline and "(file" in wline:
-                        # Look backwards from here for a quoted procedure call with {name}
-                        for bi in range(wi - 1, -1, -1):
-                            bline = stack_window[bi].strip().strip('"')
-                            proc_m = re.match(r"(\w+)\s+\{([^}]+)\}", bline)
-                            if proc_m:
-                                proc_name = proc_m.group(1)
-                                candidate = proc_m.group(2).strip()
-                                if (
-                                    proc_name not in _TCL_CONTROL
-                                    and "$" not in candidate
-                                    and len(candidate) > 2
-                                ):
-                                    test_name_from_stack = candidate
-                                    break
-                        break
-
-            # Fallback: try 'test "name" {' — even with $variables, it groups well
-            if not test_name_from_stack:
-                test_match = _TCL_STACK_TEST_RE.search(stack_text)
-                if test_match:
-                    test_name_from_stack = test_match.group(1).strip()
-
-            context = _context_window(lines, idx, radius=10)
+            add(f"[{status}]: {data}", error or data, context, kind)
         else:
-            context = m.group(0)
-
-        # Normalize: strip dynamic values (ports, IPs, pids, addresses) so
-        # repeated incidents aggregate into one row instead of one per run.
-        normalized_error = _scrub_volatile(error_msg)
-
-        # Strip trailing Tcl $variable suffixes like "- $type"
-        if test_name_from_stack:
-            display_name = re.sub(r"\s*-\s*\$\w+\s*$", "", test_name_from_stack).strip()
-        else:
-            display_name = ""
-
-        if display_name and test_file:
-            test_name = f"{display_name} in {test_file}"
-        elif display_name:
-            test_name = f"{display_name} (exception)"
-        elif test_file:
-            test_name = f"Exception in {test_file}"
-        else:
-            test_name = f"Exception: {normalized_error[:80]}"
-        _add(test_name, error_msg, context)
-
-    # 7. Fallback: the job clearly failed but no test name could be extracted.
-    #    Do NOT invent a fake test row from a generic runner message. Record
-    #    exactly ONE stable per-job "unattributed failure" bucket so the failed
-    #    job stays visible in the counts and aggregates across days (instead of
-    #    splitting by exit code / pid). Keyed by job name when available.
-    if not failures and signal_seen:
-        crash = _CRASH_RE.search(cleaned)
-        if crash:
-            # A server crash with no attributable test -> dedicated crash bucket.
-            # A log may contain several "crashed by signal" lines (intentional
-            # crash-tests that pass earlier in the run); the one that actually
-            # ended the run is the LAST. Derive signal + address from that block.
-            crash_line_idxs = [
-                i for i, line in enumerate(lines) if "crashed by signal:" in line
-            ]
-            cidx = crash_line_idxs[-1]
-            signal_no = _CRASH_RE.search(lines[cidx]).group(1)
-            block = "\n".join(lines[cidx : cidx + 8])
-            addr_m = _CRASH_ADDR_RE.search(block)
-            addr = f", address {addr_m.group(1)}" if addr_m else ""
-            summary_msg = f"crashed by signal: {signal_no}{addr}"
-            context = _context_window(lines, cidx, radius=15)
-            bucket = f"{job_name}: server crash" if job_name else "server crash"
-        else:
-            gha = _GHA_ERROR_RE.search(cleaned)
-            tmo = _TIMEOUT_RE.search(cleaned)
-            if gha:
-                summary_msg = gha.group(1).strip()
-            elif tmo:
-                summary_msg = f"TIMEOUT: {tmo.group(1).strip()}"
-            else:
-                summary_msg = ""
-            idx = _find_line_index(lines, "##[error]")
-            context = (
-                _context_window(lines, idx, radius=15) if idx >= 0 else summary_msg
+            add(
+                f"{test[0]} in {test[1]}",
+                error or f"[{status}]: {data}",
+                context,
+                "test",
             )
-            bucket = (
-                f"{job_name}: unattributed failure"
-                if job_name
-                else "unattributed failure"
-            )
-        failures.append(
-            TestFailure(
-                test_name=bucket,
-                error_summary=summary_msg,
-                log_lines=context.strip(),
-            )
+
+    if not failures:
+        # Sentinel and legacy-cluster tests print ``<time>> <name>: FAILED``.
+        for index, line in enumerate(plain):
+            match = _INSTANCE_FAILURE_RE.match(line)
+            if match:
+                add(match.group("name"), "FAILED", _window(plain, index), "sentinel")
+
+    index = next((i for i, line in enumerate(plain) if "##[error]" in line), -1)
+    if not failures and index >= 0 and not _SETUP_STEP_RE.search(failed_step):
+        # The job failed and said why nowhere: one row per job keeps it visible.
+        summary = plain[index].split("##[error]", 1)[1].strip()
+        bucket = (
+            f"{job_name}: unattributed failure" if job_name else "unattributed failure"
         )
+        add(bucket, summary, _window(plain, index, 15), "unattributed")
 
     return failures
