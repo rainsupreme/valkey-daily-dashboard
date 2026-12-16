@@ -211,6 +211,17 @@ def name_level(rows: List[Dict]) -> Dict:
     }
 
 
+def _fingerprints(causes: Set[str]) -> int:
+    """How many issues the detector opens for these causes.
+
+    It keys an issue by a hash of the cause with every number replaced, so
+    causes that differ only in a pid or an address are one issue.
+    """
+    from scripts.common.incidents import compute_fingerprint
+
+    return len({compute_fingerprint(namespace=("cause",), shapes=(c,)) for c in causes})
+
+
 def summarize(rows: List[Dict]) -> Dict:
     counts = Counter(r["verdict"] for r in rows)
     total = len(rows)
@@ -228,6 +239,7 @@ def summarize(rows: List[Dict]) -> Dict:
         "dashboard_unattributed_rows": sum(
             1 for n in dash_names if _UNATTRIBUTED.search(n)
         ),
+        "detector_valgrind_issues": _fingerprints(_valgrind_keys(rows, "detector")),
         "dashboard_valgrind_keys": sorted(_valgrind_keys(rows, "dashboard")),
         "distinct_valgrind_keys_dashboard": len(_valgrind_keys(rows, "dashboard")),
         "detector_valgrind_keys": sorted(_valgrind_keys(rows, "detector")),
@@ -263,7 +275,10 @@ def render(result: Dict) -> str:
     out.append(f"dashboard valgrind keys: {len(s['dashboard_valgrind_keys'])}")
     for k in s["dashboard_valgrind_keys"]:
         out.append(f"  - {k}")
-    out.append(f"detector valgrind keys: {len(s['detector_valgrind_keys'])}")
+    out.append(
+        f"detector valgrind keys: {len(s['detector_valgrind_keys'])}"
+        f" (issues the detector opens for them: {s['detector_valgrind_issues']})"
+    )
     for k in s["detector_valgrind_keys"]:
         out.append(f"  - {k}")
     return "\n".join(out)
