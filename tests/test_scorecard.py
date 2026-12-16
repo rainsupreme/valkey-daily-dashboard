@@ -137,6 +137,27 @@ class TestComputeScorecards:
         assert result["meta"]["total_runs"] == 0
         assert result["scorecards"] == []
 
+    def test_cancelled_run_is_not_a_clean_night(self, cache):
+        """A cancelled run has no verdict, so it is not a run a test passed."""
+        for i, status in enumerate(["failure", "cancelled", "success"]):
+            date = (_BASE + timedelta(days=i)).strftime("%Y-%m-%d")
+            cache.store_runs([_make_run(100 + i, date, status)])
+            if status == "failure":
+                cache.store_jobs(100 + i, [_make_job(200 + i, 100 + i)])
+                cache.store_failures(
+                    200 + i,
+                    [
+                        {
+                            "test_name": "t in tests/unit/foo.tcl",
+                            "error_summary": "e",
+                            "log_lines": "x",
+                        }
+                    ],
+                )
+        result = compute_scorecards(cache, days=30)
+        assert result["meta"]["total_runs"] == 2
+        assert result["scorecards"][0]["failure_rate"] == 0.5
+
     def test_basic_scorecard(self, cache):
         # Create 5 runs over 5 days, test fails on 3 of them
         base = _BASE

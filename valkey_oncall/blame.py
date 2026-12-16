@@ -50,7 +50,9 @@ def compute_blame(
         window_runs = cache.query_runs(
             repo=repo, workflow=workflow, branch=branch, event=ev
         )
-        valid_runs = select_runs(window_runs, per_run=True)[-max_runs:]
+        valid_runs = select_runs(window_runs, per_run=True, drop_cancelled=True)[
+            -max_runs:
+        ]
     else:
         since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
             "%Y-%m-%dT00:00:00Z"
@@ -58,7 +60,7 @@ def compute_blame(
         window_runs = cache.query_runs(
             repo=repo, workflow=workflow, branch=branch, since=since, event=ev
         )
-        valid_runs = select_runs(window_runs, per_run=False)
+        valid_runs = select_runs(window_runs, per_run=False, drop_cancelled=True)
 
     if not valid_runs:
         return []
@@ -78,7 +80,7 @@ def compute_blame(
     # window). The windowed pre-onset is trivially clean -- onset IS the first
     # in-window failure -- so a known flake would look novel without this.
     all_runs = cache.query_runs(repo=repo, workflow=workflow, branch=branch, event=ev)
-    hist_valid = select_runs(all_runs, per_run=per_run)
+    hist_valid = select_runs(all_runs, per_run=per_run, drop_cancelled=True)
     all_dates = [run_key(r, per_run) for r in hist_valid]
     hist_fail_dates: Dict[str, set] = defaultdict(set)
     for run in hist_valid:

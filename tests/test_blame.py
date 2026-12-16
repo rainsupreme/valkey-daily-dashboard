@@ -81,6 +81,16 @@ def _store(cache, rid, off, fail_test=None):
 
 
 class TestComputeBlame:
+    def test_cancelled_run_is_not_the_last_green_run(self, cache, mock_client):
+        """The commit range starts at the last run that passed, not a cancelled one."""
+        cache.store_runs([_make_run(100, _day(0), "success", "green")])
+        cache.store_jobs(100, [_make_job(1100, 100, "success")])
+        cache.store_runs([_make_run(101, _day(1), "cancelled", "cancelled")])
+        _store(cache, 102, 2, "t in tests/unit/foo.tcl")
+
+        (rec,) = compute_blame(cache, mock_client, days=60)
+        assert rec["last_pass_sha"] == "green"
+
     def test_empty_cache(self, cache, mock_client):
         result = compute_blame(cache, mock_client, days=14)
         assert result == []

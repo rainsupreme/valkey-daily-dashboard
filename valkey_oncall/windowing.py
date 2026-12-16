@@ -56,13 +56,20 @@ def run_key(run: Dict, per_run: bool) -> str:
     return run["run_date"][:10]
 
 
-def select_runs(all_runs: List[Dict], per_run: bool) -> List[Dict]:
+def select_runs(
+    all_runs: List[Dict], per_run: bool, drop_cancelled: bool = False
+) -> List[Dict]:
     """Return settled runs oldest-first.
+
+    *drop_cancelled* also leaves out cancelled runs. A cancelled run has no
+    verdict, so a view that counts clean runs (the scorecard, blame) must not
+    count it as one. The report's heatmap keeps it and draws a gap.
 
     In per-day mode, deduplicate to the first run seen per calendar day. In
     per-run mode, keep every settled run (each is its own column).
     """
-    active = [r for r in all_runs if r["status"] not in EXCLUDED_STATUSES]
+    excluded = EXCLUDED_STATUSES + (("cancelled",) if drop_cancelled else ())
+    active = [r for r in all_runs if r["status"] not in excluded]
     active.sort(key=lambda r: (r["run_date"], r["run_id"]))
     if per_run:
         return active

@@ -146,7 +146,7 @@ def compute_scorecards(
     runs = cache.query_runs(
         repo=repo, workflow=workflow, branch=branch, event=run_event(workflow, event)
     )
-    valid_runs = select_runs(runs, per_run=per_run)
+    valid_runs = select_runs(runs, per_run=per_run, drop_cancelled=True)
 
     if not valid_runs:
         return {"meta": {"days": days, "total_runs": 0}, "scorecards": []}
