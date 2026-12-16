@@ -25,6 +25,7 @@ from valkey_oncall.reliability import (
 from valkey_oncall.scorecard import (
     COOLING_QUIET_RUNS,
     PERSISTENT_STREAK_DAYS,
+    RECENT_RUNS,
     RESOLVED_QUIET_RUNS,
     compute_scorecards,
 )
@@ -105,7 +106,10 @@ def _asset(name: str) -> str:
 # releases page renderer).
 SC_HEAD = (
     "<thead><tr><th>#</th><th>Test</th><th>Class</th><th>Trend</th>"
-    '<th>Category</th><th>Rate</th><th title="runs failed / total runs">Runs</th>'
+    f'<th>Category</th><th title="Share of the last {RECENT_RUNS} runs the test '
+    f'failed; class and rank use it">Last {RECENT_RUNS}</th>'
+    '<th title="Share of all recorded runs the test failed">Rate</th>'
+    '<th title="runs failed / total runs, all history">Runs</th>'
     "<th>Recent activity</th></tr></thead>"
 )
 REG_HEAD = (
@@ -887,6 +891,8 @@ def render_html(
         regressions_rows=regressions_rows,
         fixed_regressions=fixed_regressions,
         persistent_streak=PERSISTENT_STREAK_DAYS,
+        recent_runs=RECENT_RUNS,
+        sc_head=SC_HEAD,
         cooling_runs=COOLING_QUIET_RUNS,
         resolved_runs=RESOLVED_QUIET_RUNS,
         warn_ci=f"{HEATMAP_WARN_CI * 100:.0f}%",
@@ -1184,6 +1190,9 @@ def _render_scorecard_rows(scorecards: List[Dict]) -> str:
         trend = sc.get("trend", 0.0)
         cat = sc.get("category", "other")
         rate = sc.get("failure_rate", 0.0) * 100
+        recent = sc.get("recent_rate", 0.0) * 100
+        recent_failed = sc.get("recent_days_failed", 0)
+        recent_runs = sc.get("recent_runs", 0)
         days_failed = sc.get("days_failed", 0)
         total_runs = sc.get("total_runs", 0)
         series = sc.get("daily_series", [])
@@ -1197,6 +1206,7 @@ def _render_scorecard_rows(scorecards: List[Dict]) -> str:
             arrow, tr_cls, tr_title = "→", "trend-flat", "flat"
         tr_title = f"{tr_title} (slope {trend:+.3f}/day)"
         rate_str = f"{rate:.0f}%" if rate >= 1 else f"{rate:.1f}%"
+        recent_str = f"{recent:.0f}%" if recent >= 1 else f"{recent:.1f}%"
         tr_cls_attr = ' class="stale-row"' if stale else ""
         stale_title = " · stale (no failure in recent window)" if stale else ""
 
@@ -1204,6 +1214,7 @@ def _render_scorecard_rows(scorecards: List[Dict]) -> str:
             f"<tr{tr_cls_attr} "
             f'data-cat="{html.escape(cat)}" data-class="{cls}" '
             f'data-trend="{trend}" data-rate="{rate:.4f}" data-days="{days_failed}" '
+            f'data-recent="{recent:.4f}" '
             f'data-stale="{int(stale)}">'
             f'<td class="rank">{i}</td>'
             f'<td class="test-name" title="{html.escape(name)}{stale_title}">'
@@ -1211,6 +1222,8 @@ def _render_scorecard_rows(scorecards: List[Dict]) -> str:
             f'<td><span class="badge-{cls}" title="{cls}">{cls}</span></td>'
             f'<td class="{tr_cls}" title="{tr_title}">{arrow}</td>'
             f'<td><span class="cat-chip">{html.escape(cat)}</span></td>'
+            f'<td class="freq" title="failed {recent_failed} of the last '
+            f'{recent_runs} runs">{recent_str}</td>'
             f'<td class="freq" title="failed {days_failed} of {total_runs} '
             f'recorded runs (all history)">{rate_str}</td>'
             f'<td class="freq">{days_failed}/{total_runs}</td>'
@@ -1233,10 +1246,7 @@ def _render_resolved_section(resolved: List[Dict]) -> str:
         f"<summary>Resolved / quiet ({len(resolved)}) — no failure in the "
         f"last {RESOLVED_QUIET_RUNS}+ runs</summary>"
         '<table class="scorecard-table">'
-        "<thead><tr><th>#</th><th>Test</th><th>Class</th><th>Trend</th>"
-        '<th>Category</th><th title="Share of all recorded runs the test '
-        'failed">Rate</th><th title="runs failed / total runs">Runs</th><th>Recent activity</th></tr></thead>'
-        f"<tbody>{rows}</tbody></table></details>"
+        f"{SC_HEAD}<tbody>{rows}</tbody></table></details>"
     )
 
 
@@ -1810,10 +1820,10 @@ ${sla_panel}
 <div class="section">
   <h2>Flaky Test Scorecard</h2>
   <p class="hint">Every test that has failed in recorded CI history, ranked worst-first — the full flaky roster, independent of the recent heatmap above.
-    Rate = share of all recorded runs the test failed (the denominator grows as history accrues, so low rates become expressible over time).
-    Class: <span class="badge-persistent">persistent</span> = fails a majority of runs, or the last ${persistent_streak} runs straight ·
+    Ranked by Last ${recent_runs} = share of the last ${recent_runs} runs the test failed; the class uses the same runs. Rate = share of all recorded runs the test failed, shown for context.
+    Class: <span class="badge-persistent">persistent</span> = fails a majority of the last ${recent_runs} runs, or the last ${persistent_streak} runs straight ·
     <span class="badge-flaky">flaky</span> = recurring / intermittent ·
-    <span class="badge-rare">rare</span> = a single one-off failure.
+    <span class="badge-rare">rare</span> = at most one failure in the last ${recent_runs} runs.
     Trend: <span class="trend-up">↑</span> worse / <span class="trend-down">↓</span> better / <span class="trend-flat">→</span> flat (recent window).
     Greyed rows are cooling off (no failure in the last ${cooling_runs}+ runs); tests quiet for ${resolved_runs}+ runs drop to the collapsed <b>Resolved</b> sub-list below. The activity sparkline shows failure counts over the recent window.
   </p>
@@ -1826,12 +1836,13 @@ ${sla_panel}
       <select id="sc-cat"><option value="">all</option></select>
     </label>
     <span style="margin-left:10px;">Sort:</span>
+    <button data-sort="recent">last ${recent_runs}</button>
     <button data-sort="rate">rate</button>
     <button data-sort="trend">trend</button>
     <button data-sort="days">days</button>
   </div>
   <table class="scorecard-table">
-    <thead><tr><th>#</th><th>Test</th><th>Class</th><th>Trend</th><th>Category</th><th title="Share of all recorded runs the test failed">Rate</th><th title="runs failed / total runs">Runs</th><th title="Failures over the recent window">Recent activity</th></tr></thead>
+    ${sc_head}
     <tbody id="scorecard-body">${scorecard_rows}</tbody>
   </table>
   ${resolved_section}

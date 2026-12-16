@@ -24,6 +24,11 @@ RESOLVED_QUIET_RUNS = 30
 # "cooling off" -- greyed in the active roster as a soft fixed signal.
 COOLING_QUIET_RUNS = 7
 
+# The class and the rank use the last this many runs (CI days in Daily
+# mode). Thirty matches the rolling 30-run green rate the project tracks and
+# RESOLVED_QUIET_RUNS: a test with no failure in this window is resolved.
+RECENT_RUNS = 30
+
 
 def _recent_streak(daily_series: List[int]) -> int:
     """Count trailing consecutive days with >=1 failure (most-recent first)."""
@@ -39,19 +44,21 @@ def _recent_streak(daily_series: List[int]) -> int:
 def _classify(days_failed: int, total_runs: int, recent_streak: int = 0) -> str:
     """Classify flakiness from failure *counts* + recent streak.
 
+    The counts are over the last ``RECENT_RUNS`` runs, so a test fixed long
+    ago does not stay persistent.
+
     Bands:
-      * persistent: fails the majority of recorded runs (rate >= 50%) OR
+      * persistent: fails the majority of those runs (rate >= 50%) OR
         has failed every run for the last ``PERSISTENT_STREAK_DAYS``
         consecutive CI days -- actively/consistently broken, so it reads as
         a real regression rather than a flake.
-      * rare: failed on exactly one CI day in all recorded history -- a
-        one-off; effectively noise.
+      * rare: failed on at most one of those runs -- a one-off; effectively
+        noise.
       * flaky: everything else -- recurring but intermittent.
 
     We classify on counts rather than a sub-1% rate because with ~daily CI
-    the smallest expressible nonzero rate is 1/N (N = recorded days), so a
-    hardcoded "< 1%" band is unreachable until years of history accrue.
-    The rate itself is still reported for context.
+    the smallest expressible nonzero rate is 1/N (N = runs counted), so a
+    hardcoded "< 1%" band is unreachable.
     """
     rate = (days_failed / total_runs) if total_runs else 0.0
     if rate >= 0.5 or recent_streak >= PERSISTENT_STREAK_DAYS:
@@ -135,18 +142,17 @@ def compute_scorecards(
     :func:`valkey_oncall.windowing.run_event`); the default keeps only the
     nightly schedule for daily.yml and pushes for ci.yml.
 
-    The failure *rate* and classification use ALL cached history (not just
-    the recent ``days`` window), so the denominator grows over time and low
-    rates become expressible -- with ~daily CI, a fixed window of N days
-    can never express a rate below 1/N. The trend, sparkline and the
-    recent-streak that drives the "persistent" badge use the recent
-    ``days``-day window, so the "getting worse lately" signal stays
-    recency-aware. ``runs_since_last_fail`` counts clean runs since the last
+    The classification and the sort order use the last ``RECENT_RUNS`` runs
+    (``recent_rate``), so a test fixed long ago drops down the list and one
+    failing half of its recent runs ranks first. ``failure_rate`` is over
+    ALL cached history and is only shown, for context. The trend, sparkline
+    and the recent-streak that drives the "persistent" badge use the recent
+    ``days``-day window. ``runs_since_last_fail`` counts clean runs since the last
     failure; ``resolved`` (>= RESOLVED_QUIET_RUNS) flags presumed-fixed tests
     for the collapsed sub-list, and ``stale`` greys cooling-off rows.
 
     Returns a dict with metadata and a list of test scorecards sorted by
-    failure rate (descending).
+    recent rate (descending).
     """
     # Rate/roster span ALL cached runs; trend/sparkline span the recent window.
     runs = cache.query_runs(
@@ -166,6 +172,7 @@ def compute_scorecards(
             "%Y-%m-%d"
         )
         recent_dates = [d for d in all_dates if d >= recent_cutoff]
+    rank_dates = all_dates[-RECENT_RUNS:]
 
     # Gather failures per test per date
     # test_name -> {date -> count}
@@ -197,6 +204,9 @@ def compute_scorecards(
         days_failed = len(date_counts)  # over ALL history
         total_hits = sum(date_counts.values())
         failure_rate = round(days_failed / total_runs, 4)
+        recent_failed = sum(1 for d in rank_dates if d in date_counts)
+        recent_hits = sum(date_counts.get(d, 0) for d in rank_dates)
+        recent_rate = round(recent_failed / len(rank_dates), 4)
 
         # Recent series drives trend + sparkline + persistent streak.
         daily_series = [date_counts.get(d, 0) for d in recent_dates]
@@ -219,18 +229,29 @@ def compute_scorecards(
                 "total_hits": total_hits,
                 "total_runs": total_runs,
                 "failure_rate": failure_rate,
+                "recent_days_failed": recent_failed,
+                "recent_runs": len(rank_dates),
+                "recent_rate": recent_rate,
+                "recent_hits": recent_hits,
                 "recent_streak": streak,
                 "runs_since_last_fail": runs_since_last_fail,
                 "resolved": resolved,
                 "stale": stale,
-                "classification": _classify(days_failed, total_runs, streak),
+                "classification": _classify(recent_failed, len(rank_dates), streak),
                 "trend": _trend(daily_series),
                 "daily_series": daily_series,
             }
         )
 
-    # Sort by failure rate descending, then total hits
-    scorecards.sort(key=lambda s: (-s["failure_rate"], -s["total_hits"]))
+    # Rank by the recent window; all-history rate and hits break ties.
+    scorecards.sort(
+        key=lambda s: (
+            -s["recent_rate"],
+            -s["recent_hits"],
+            -s["failure_rate"],
+            -s["total_hits"],
+        )
+    )
 
     return {
         "meta": {
@@ -240,6 +261,7 @@ def compute_scorecards(
             "repo": repo,
             "total_runs": total_runs,
             "trend_days": days,
+            "recent_runs": len(rank_dates),
             "window_start": all_dates[0],
             "window_end": all_dates[-1],
             "generated": datetime.now(timezone.utc).isoformat(),

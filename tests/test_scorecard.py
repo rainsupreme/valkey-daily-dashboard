@@ -284,6 +284,39 @@ class TestComputeScorecards:
         assert result["scorecards"][0]["classification"] == "persistent"
         assert result["scorecards"][1]["failure_rate"] == 0.5
 
+    def test_class_and_rank_use_the_recent_runs(self, cache):
+        """A test fixed long ago drops below tests that fail now."""
+        start = datetime.now(timezone.utc) - timedelta(days=101)
+        for i in range(100):
+            date = (start + timedelta(days=i)).strftime("%Y-%m-%d")
+            cache.store_runs([_make_run(1000 + i, date)])
+            cache.store_jobs(1000 + i, [_make_job(2000 + i, 1000 + i)])
+            names = []
+            if i < 60:
+                names.append("fixed_long_ago in tests/unit/a.tcl")
+            if i >= 70 and i % 2 == 0:
+                names.append("half_of_recent in tests/unit/b.tcl")
+            if i % 12 == 0:
+                names.append("steady_flake in tests/unit/c.tcl")
+            cache.store_failures(
+                2000 + i,
+                [{"test_name": n, "error_summary": "e", "log_lines": "x"} for n in names],
+            )
+        cards = compute_scorecards(cache, days=30)["scorecards"]
+        assert [s["test_name"].split()[0] for s in cards] == [
+            "half_of_recent",
+            "steady_flake",
+            "fixed_long_ago",
+        ]
+        by = {s["test_name"].split()[0]: s for s in cards}
+        assert by["half_of_recent"]["recent_rate"] == 0.5
+        assert by["half_of_recent"]["recent_runs"] == 30
+        assert by["half_of_recent"]["classification"] == "persistent"
+        # The all-history rate is still reported.
+        assert by["fixed_long_ago"]["failure_rate"] == 0.6
+        assert by["fixed_long_ago"]["recent_rate"] == 0.0
+        assert by["fixed_long_ago"]["classification"] != "persistent"
+
     def test_trend_positive_when_getting_worse(self, cache):
         base = _BASE
         for i in range(7):
