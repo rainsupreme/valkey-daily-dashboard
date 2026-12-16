@@ -77,7 +77,7 @@ def _trend(daily_hits: List[int]) -> float:
     return round(num / den, 4) if den else 0.0
 
 
-def _extract_category(test_name: str) -> str:
+def _extract_category(test_name: str, kind: str = "test") -> str:
     """Categorize a failure by its test *harness*, not its directory.
 
     Valkey's tcl suites all boot a real server, so they are integration-
@@ -86,17 +86,25 @@ def _extract_category(test_name: str) -> str:
     name is historical and misleading. Only the C/C++ gtest suite contains
     true unit tests, so ``unit`` is reserved for those.
 
+    *kind* is the row kind the log parser returned for the failure
+    (``TestFailure.kind``). The parser names a failed gtest case
+    ``[err]: Unit test <Suite.Test> failed in <file>`` and a failed sentinel
+    test by its description alone, so only the kind (and for gtest the
+    ``Unit test`` cause) identifies them.
+
       * unit        -- C/C++ gtest unit tests (the only real unit tests)
       * cluster     -- tcl tests exercising cluster mode
-      * sentinel    -- tcl sentinel tests
+      * sentinel    -- sentinel tests (kind ``sentinel``, or a tcl file
+                       under tests/sentinel)
       * modules     -- tcl module-API tests
       * integration -- all other server-booting tcl tests
       * other       -- job-level buckets (unattributed failures, sanitizer
                        / build jobs) with no tcl file
     """
     name = test_name
-    # True unit tests: the C/C++ gtest binary, or a src/ path.
-    if "GTest" in name or " in src/" in name:
+    if kind == "sentinel":
+        return "sentinel"
+    if kind == "cause" and name.startswith("[err]: Unit test "):
         return "unit"
     if " in tests/" in name:
         segs = name.split(" in tests/", 1)[1].split("/")
@@ -108,8 +116,6 @@ def _extract_category(test_name: str) -> str:
             return "modules"
         # unit/, unit/type/, integration/, ... are all server-booting tcl.
         return "integration"
-    if "sentinel" in name.lower():
-        return "sentinel"
     return "other"
 
 
@@ -167,6 +173,7 @@ def compute_scorecards(
     # Track first/last seen
     test_first_seen: Dict[str, str] = {}
     test_last_seen: Dict[str, str] = {}
+    test_kind: Dict[str, str] = {}
 
     for run in valid_runs:
         date_key = run_key(run, per_run)
@@ -178,6 +185,7 @@ def compute_scorecards(
                 if name is None:
                     continue
                 test_failures[name][date_key] += 1
+                test_kind.setdefault(name, f.get("kind", "test"))
                 if name not in test_first_seen or date_key < test_first_seen[name]:
                     test_first_seen[name] = date_key
                 if name not in test_last_seen or date_key > test_last_seen[name]:
@@ -204,7 +212,7 @@ def compute_scorecards(
         scorecards.append(
             {
                 "test_name": test_name,
-                "category": _extract_category(test_name),
+                "category": _extract_category(test_name, test_kind[test_name]),
                 "first_seen": test_first_seen[test_name],
                 "last_seen": last_seen,
                 "days_failed": days_failed,

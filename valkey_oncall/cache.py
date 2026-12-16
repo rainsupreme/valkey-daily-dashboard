@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS test_failures (
     test_name     TEXT    NOT NULL,
     error_summary TEXT    NOT NULL,
     log_lines     TEXT    NOT NULL,
+    kind          TEXT    NOT NULL DEFAULT 'test',
     UNIQUE(job_id, test_name)
 );
 
@@ -75,11 +76,15 @@ _MIGRATIONS = [
         "ALTER TABLE workflow_runs ADD COLUMN repo TEXT NOT NULL DEFAULT 'valkey-io/valkey'",
         "CREATE INDEX IF NOT EXISTS idx_runs_repo ON workflow_runs(repo)",
     ),
+    # Migration 2: keep the row kind the log parser returns
+    (
+        "ALTER TABLE test_failures ADD COLUMN kind TEXT NOT NULL DEFAULT 'test'",
+    ),
 ]
 
 # Bump this when log_parser.py changes produce different test_name values.
 # On mismatch, test_failures and parse_status are wiped and re-parsed.
-PARSER_VERSION = 8
+PARSER_VERSION = 9
 
 
 def _now_iso() -> str:
@@ -375,14 +380,15 @@ class Cache:
         now = _now_iso()
         self._conn.executemany(
             """INSERT OR IGNORE INTO test_failures
-               (job_id, test_name, error_summary, log_lines)
-               VALUES (:job_id, :test_name, :error_summary, :log_lines)""",
+               (job_id, test_name, error_summary, log_lines, kind)
+               VALUES (:job_id, :test_name, :error_summary, :log_lines, :kind)""",
             [
                 {
                     "job_id": job_id,
                     "test_name": f["test_name"],
                     "error_summary": f["error_summary"],
                     "log_lines": f["log_lines"],
+                    "kind": f.get("kind", "test"),
                 }
                 for f in failures
             ],
@@ -441,8 +447,8 @@ class Cache:
 
         # Always join with parse_status for date filtering
         base = (
-            "SELECT tf.job_id, tf.test_name, tf.error_summary, tf.log_lines "
-            "FROM test_failures tf "
+            "SELECT tf.job_id, tf.test_name, tf.error_summary, tf.log_lines, "
+            "tf.kind FROM test_failures tf "
             "JOIN parse_status ps ON tf.job_id = ps.job_id"
         )
 

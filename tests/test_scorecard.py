@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from valkey_oncall.cache import Cache
+from valkey_oncall.log_parser import parse_job_log
 from valkey_oncall.scorecard import (
     RESOLVED_QUIET_RUNS,
     _classify,
@@ -84,13 +85,19 @@ class TestExtractCategory:
         assert _extract_category("some test in tests/sentinel/baz.tcl") == "sentinel"
 
     def test_gtest_is_unit(self):
-        assert _extract_category("GTest FAILED: SomeTest.Case") == "unit"
+        # The name the parser gives a failed gtest case (kind "cause").
+        name = "[err]: Unit test Suite.Case failed in test_foo.cpp"
+        assert _extract_category(name, "cause") == "unit"
 
-    def test_src_path_is_unit(self):
-        assert _extract_category("test_foo in src/unit/test_ziplist.c") == "unit"
+    def test_other_cause_is_not_unit(self):
+        name = "[err]: Valgrind error: Invalid read of size 8 at memcpy"
+        assert _extract_category(name, "cause") == "other"
 
-    def test_sentinel_keyword(self):
-        assert _extract_category("Sentinel failover test") == "sentinel"
+    def test_sentinel_kind(self):
+        # A sentinel test is named by its description alone.
+        assert _extract_category("Sentinel ignores hello messages", "sentinel") == (
+            "sentinel"
+        )
 
     def test_other(self):
         assert _extract_category("random test name") == "other"
@@ -136,6 +143,49 @@ class TestComputeScorecards:
         result = compute_scorecards(cache, days=14)
         assert result["meta"]["total_runs"] == 0
         assert result["scorecards"] == []
+
+    def test_parsed_gtest_and_sentinel_rows_get_their_class(self, cache):
+        """Rows from the parser keep their kind through the cache."""
+        logs = [
+            "[ RUN      ] Suite.Case\n"
+            "src/unit/test_foo.cpp:41: Failure\n"
+            "[  FAILED  ] Suite.Case (12 ms)\n",
+            "03:49:26> Sentinel ignores hello messages: FAILED: nope\n",
+        ]
+        date = _BASE.strftime("%Y-%m-%d")
+        cache.store_runs([_make_run(100, date)])
+        cache.store_jobs(100, [_make_job(200, 100), _make_job(201, 100)])
+        for job_id, log in zip((200, 201), logs):
+            rows = [
+                {
+                    "test_name": f.test_name,
+                    "error_summary": f.error_summary,
+                    "log_lines": f.log_lines,
+                    "kind": f.kind,
+                }
+                for f in parse_job_log(log, job_name="test-ubuntu")
+            ]
+            cache.store_failures(job_id, rows)
+        # A tcl failure stored without a kind keeps the default.
+        cache.store_failures(
+            200,
+            [
+                {
+                    "test_name": "t in tests/unit/foo.tcl",
+                    "error_summary": "x",
+                    "log_lines": "x",
+                }
+            ],
+        )
+        cats = {
+            s["test_name"]: s["category"]
+            for s in compute_scorecards(cache, days=30)["scorecards"]
+        }
+        assert cats == {
+            "[err]: Unit test Suite.Case failed in test_foo.cpp": "unit",
+            "Sentinel ignores hello messages": "sentinel",
+            "t in tests/unit/foo.tcl": "integration",
+        }
 
     def test_cancelled_run_is_not_a_clean_night(self, cache):
         """A cancelled run has no verdict, so it is not a run a test passed."""

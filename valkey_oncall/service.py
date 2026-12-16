@@ -240,6 +240,7 @@ class OnCallService:
                     "test_name": f.test_name,
                     "error_summary": f.error_summary,
                     "log_lines": f.log_lines,
+                    "kind": f.kind,
                 }
                 for f in failures
             ]
