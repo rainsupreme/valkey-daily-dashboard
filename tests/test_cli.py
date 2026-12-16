@@ -487,7 +487,9 @@ class TestCLIIntegration:
         cache.store_runs([_map_run(_api_run(1), "valkey-io/valkey")])
         cache.store_jobs(1, [_map_job(_api_job(1001))])
         cache.store_log(
-            1001, "[err]: test_acl_setuser in tests/unit.tcl\nExpected OK but got ERR\n"
+            1001,
+            "[err]: test_acl_setuser in tests/unit.tcl\n"
+            "*** [err]: test_acl_setuser in tests/unit.tcl\n",
         )
 
         mock_client = MagicMock(repo="valkey-io/valkey")

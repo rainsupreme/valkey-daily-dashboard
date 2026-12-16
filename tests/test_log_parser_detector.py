@@ -113,6 +113,36 @@ def test_valgrind_key_is_first_error_and_frames() -> None:
     ]
 
 
+def _banner_only(pid: int, tags: str, last_ok: str) -> str:
+    return (
+        f"=== ({tags}) Starting server on 127.0.0.1:21276 ok\n"
+        f"[ok]: {last_ok} (12 ms)\n"
+        "\n"
+        f"===== Start of server log (pid {pid}) =====\n"
+        "\n"
+        f"[err]: Valgrind error: =={pid}== Memcheck, a memory error detector\n"
+        f"*** [err]: Valgrind error: =={pid}== Memcheck, a memory error detector\n"
+        f"=={pid}== Command: valkey-server\n"
+    )
+
+
+def test_banner_only_valgrind_report_is_keyed_by_where_it_happened() -> None:
+    a1 = names(_banner_only(10502, "scripting external:skip", "Debug works"))
+    a2 = names(_banner_only(99001, "scripting external:skip", "Debug works"))
+    b = names(_banner_only(10502, "repl durability external:skip", "Kill works"))
+    assert a1 == a2  # a new pid is the same cause
+    assert a1 != b  # a different test is another cause
+    assert a1 == [
+        "[err]: Valgrind error: report has no error line, "
+        "server (scripting external:skip), after 'Debug works'"
+    ]
+    assert kinds(_banner_only(1, "t", "x")) == {
+        "[err]: Valgrind error: report has no error line, server (t), after 'x'": (
+            "valgrind"
+        )
+    }
+
+
 def test_leak_check_name_loses_its_pid_for_the_scorecard() -> None:
     log = "*** [err]: Check for memory leaks (pid 4321) in tests/unit/x.tcl\n"
     (name,) = names(log)

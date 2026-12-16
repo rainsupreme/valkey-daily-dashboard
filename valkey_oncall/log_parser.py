@@ -11,6 +11,10 @@ lists any job where the names differ.
 
 Where this parser goes beyond the detector, ``TestFailure.kind`` says so:
 
+* ``valgrind``: a valgrind report that holds only its banner (the server was
+  killed, so valgrind wrote no error) is keyed by the server's test tags and
+  the last test that passed before it, not by the banner. The detector keys
+  it by the banner, which is the same text for every such report.
 * ``sentinel``: a failed sentinel or legacy-cluster test, which the detector
   reports as unexplained.
 * ``unattributed``: a failed job that printed no cause, kept as one row per
@@ -183,6 +187,12 @@ _GTEST_LOCATION_RE = re.compile(
 # The sentinel and legacy cluster harnesses report ``09:24:21> <name>: FAILED``.
 _INSTANCE_FAILURE_RE = re.compile(r"^\d\d:\d\d:\d\d> (?P<name>.+?): FAILED\b")
 
+# What a valgrind report with no error shows: the server's tags, set where the
+# server started, and the test that passed last.
+_SERVER_START_RE = re.compile(r"^=== \((?P<tags>[^)]*)\) Starting server on ")
+_OK_RE = re.compile(r"^\[ok\]: (?P<name>.+?)(?: \(\d+ ms\))?$")
+_CONTEXT_LOOKBACK = 400
+
 _Finding = Tuple[str, str, str, str]  # status, data, error, kind
 
 
@@ -338,6 +348,46 @@ def _report_cause(kind: str, first: str, following: List[str]) -> Optional[str]:
     return None
 
 
+def _banner_only_cause(first: str, plain: List[str], index: int) -> str:
+    """A key for a valgrind report that names no error, from where it happened.
+
+    The server's pid and addresses change every night and the banner is the
+    same for every such report, so neither tells two causes apart. What does
+    is the test tags the server was started with and the test that passed
+    last before it. The detector doc keys a report by its first error and
+    frames; with no error, this is the nearest stable fact. Shortcut: a new
+    test inserted before the failing one renames the key, so one old row
+    stops and a new one starts.
+    """
+    pid = re.search(r"==(\d+)==", first)
+    start = index
+    if pid:
+        marker = f"===== Start of server log (pid {pid.group(1)}) ====="
+        for i in range(index):
+            if plain[i] == marker:
+                start = i
+                break
+    tags = ""
+    last_ok = ""
+    for line in reversed(plain[max(0, start - _CONTEXT_LOOKBACK) : start]):
+        if not tags:
+            m = _SERVER_START_RE.match(line)
+            if m:
+                tags = m.group("tags")
+        if not last_ok:
+            m = _OK_RE.match(line)
+            if m:
+                last_ok = m.group("name")
+        if tags and last_ok:
+            break
+    cause = "Valgrind error: report has no error line"
+    if tags:
+        cause += f", server ({tags})"
+    if last_ok:
+        cause += f", after '{last_ok}'"
+    return cause
+
+
 def _findings(plain: List[str]) -> List[_Finding]:
     lines: List[_Finding] = []
     for index, line in enumerate(plain):
@@ -355,6 +405,8 @@ def _findings(plain: List[str]) -> List[_Finding]:
                 )
                 if cause is not None:
                     data = cause
+                elif report.group("kind") == "Valgrind error":
+                    data, kind = _banner_only_cause(data, plain, index), "valgrind"
             lines.append((match.group("status"), data, "", kind))
             continue
         match = _EXCEPTION_RE.match(line)
